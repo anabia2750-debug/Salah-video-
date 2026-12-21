@@ -7,6 +7,7 @@ on:
       - 'salah-map-video.zip'
       - 'salah-map-video/**'
       - '.github/workflows/render-salah.yml'
+      - '.github/workflows/render-salah-fixed-v4.yml'
 
 permissions:
   contents: read
@@ -190,6 +191,33 @@ jobs:
             }
           }
           console.log('Country boundary data verified.');
+          NODE
+
+      - name: Apply safe FontFaceSet TypeScript compatibility fix
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          cd "$PROJECT_DIR"
+          test -s src/Video.tsx
+          node --input-type=module <<'NODE'
+          import fs from 'node:fs';
+          const file = 'src/Video.tsx';
+          let source = fs.readFileSync(file, 'utf8');
+          const before = source;
+          // Some project TypeScript DOM typings omit FontFaceSet.add even though
+          // the browser API exists. Keep runtime behavior unchanged and cast only
+          // this browser API boundary for static type-checking.
+          source = source.replace(/document\.fonts\.add\s*\(/g, '(document.fonts as any).add(');
+          if (source === before && /document\.fonts\.add\s*\(/.test(before)) {
+            throw new Error('Could not apply FontFaceSet compatibility fix.');
+          }
+          if (/document\.fonts\.add\s*\(/.test(source)) {
+            throw new Error('Unpatched document.fonts.add call remains.');
+          }
+          fs.writeFileSync(file, source);
+          console.log(source === before
+            ? 'No document.fonts.add call found; source left unchanged.'
+            : 'Applied FontFaceSet compatibility cast; runtime behavior is unchanged.');
           NODE
 
       - name: Verify TypeScript

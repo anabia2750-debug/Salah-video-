@@ -7,7 +7,6 @@ on:
       - 'salah-map-video.zip'
       - 'salah-map-video/**'
       - '.github/workflows/render-salah.yml'
-      - '.github/workflows/render-salah-fixed-v2.yml'
 
 permissions:
   contents: read
@@ -30,48 +29,54 @@ jobs:
         with:
           node-version: '20'
 
-      # Do not assume ffmpeg is preinstalled. Try Ubuntu packages with retries;
-      # if the Ubuntu mirror is unavailable, install portable npm binaries.
-      - name: Install media tools with fallback
+      - name: Install and verify FFmpeg tools
         shell: bash
         run: |
           set -Eeuo pipefail
           mkdir -p "$RUNNER_TEMP/media-tools"
-          MEDIA_OK=0
+
+          FFMPEG_BIN=""
+          FFPROBE_BIN=""
 
           if command -v ffmpeg >/dev/null 2>&1 && command -v ffprobe >/dev/null 2>&1; then
-            MEDIA_OK=1
-            echo "Using runner-provided ffmpeg and ffprobe."
+            FFMPEG_BIN="$(command -v ffmpeg)"
+            FFPROBE_BIN="$(command -v ffprobe)"
           else
-            echo "FFmpeg not present; trying Ubuntu package installation."
+            echo "Installing FFmpeg from Ubuntu repositories..."
             for attempt in 1 2 3; do
-              echo "apt update attempt $attempt/3"
-              if sudo apt-get update -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30; then
-                if sudo apt-get install -y --no-install-recommends ffmpeg; then
-                  MEDIA_OK=1
-                  break
-                fi
+              if sudo apt-get update -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 &&
+                 sudo apt-get install -y --no-install-recommends ffmpeg; then
+                break
               fi
-              sleep 8
+              echo "APT attempt $attempt failed."
+              sleep 5
             done
+
+            if command -v ffmpeg >/dev/null 2>&1 && command -v ffprobe >/dev/null 2>&1; then
+              FFMPEG_BIN="$(command -v ffmpeg)"
+              FFPROBE_BIN="$(command -v ffprobe)"
+            fi
           fi
 
-          if [ "$MEDIA_OK" -eq 1 ] && command -v ffmpeg >/dev/null 2>&1 && command -v ffprobe >/dev/null 2>&1; then
-            echo "FFMPEG_BIN=$(command -v ffmpeg)" >> "$GITHUB_ENV"
-            echo "FFPROBE_BIN=$(command -v ffprobe)" >> "$GITHUB_ENV"
-          else
-            echo "Ubuntu package installation unavailable; installing portable npm binaries."
+          if [ -z "$FFMPEG_BIN" ] || [ -z "$FFPROBE_BIN" ]; then
+            echo "APT unavailable; installing portable npm binaries..."
             npm install --prefix "$RUNNER_TEMP/media-tools" --no-save --no-package-lock --no-audit --no-fund ffmpeg-static ffprobe-static
-            FFMPEG_PATH="$(node -e "process.stdout.write(require('$RUNNER_TEMP/media-tools/node_modules/ffmpeg-static'))")"
-            FFPROBE_PATH="$(node -e "process.stdout.write(require('$RUNNER_TEMP/media-tools/node_modules/ffprobe-static').path)")"
-            test -x "$FFMPEG_PATH"
-            test -x "$FFPROBE_PATH"
-            echo "FFMPEG_BIN=$FFMPEG_PATH" >> "$GITHUB_ENV"
-            echo "FFPROBE_BIN=$FFPROBE_PATH" >> "$GITHUB_ENV"
+            FFMPEG_BIN="$(node -e "process.stdout.write(require(process.env.RUNNER_TEMP + '/media-tools/node_modules/ffmpeg-static'))")"
+            FFPROBE_BIN="$(node -e "process.stdout.write(require(process.env.RUNNER_TEMP + '/media-tools/node_modules/ffprobe-static').path)")"
           fi
 
-          echo "FFmpeg: $FFMPEG_BIN"
-          echo "FFprobe: $FFPROBE_BIN"
+          test -n "$FFMPEG_BIN" && test -x "$FFMPEG_BIN"
+          test -n "$FFPROBE_BIN" && test -x "$FFPROBE_BIN"
+
+          # GITHUB_ENV is for later steps; local variables are also set above
+          # so this same step can safely use them with set -u.
+          {
+            echo "FFMPEG_BIN=$FFMPEG_BIN"
+            echo "FFPROBE_BIN=$FFPROBE_BIN"
+          } >> "$GITHUB_ENV"
+
+          echo "FFmpeg executable: $FFMPEG_BIN"
+          echo "FFprobe executable: $FFPROBE_BIN"
           "$FFMPEG_BIN" -version | head -n 1
           "$FFPROBE_BIN" -version | head -n 1
 
@@ -80,63 +85,74 @@ jobs:
         run: |
           set -Eeuo pipefail
           WORK="$GITHUB_WORKSPACE"
-          if [ -f "$WORK/package.json" ] && [ -f "$WORK/src/index.ts" ]; then
+          PROJECT_DIR=""
+
+          if [ -s "$WORK/package.json" ] && [ -s "$WORK/src/index.ts" ]; then
             PROJECT_DIR="$WORK"
           else
-            ZIP_FILE="$(find "$WORK" -maxdepth 5 -type f -iname 'salah-map-video.zip' -print -quit || true)"
-            if [ -z "$ZIP_FILE" ]; then
-              ZIP_FILE="$(find "$WORK" -maxdepth 5 -type f -iname '*.zip' -print -quit || true)"
+            ZIP_FILE="$WORK/salah-map-video.zip"
+            if [ ! -s "$ZIP_FILE" ]; then
+              ZIP_FILE="$(find "$WORK" -maxdepth 5 -type f -iname 'salah-map-video.zip' -print -quit || true)"
             fi
-            if [ -z "$ZIP_FILE" ]; then
-              echo '::error::Project ZIP not found. Upload salah-map-video.zip to repository root.'
+            if [ -z "$ZIP_FILE" ] || [ ! -s "$ZIP_FILE" ]; then
+              echo '::error::salah-map-video.zip was not found. Upload it to the repository root.'
               exit 1
             fi
+
             EXTRACT_DIR="$RUNNER_TEMP/salah-project"
             mkdir -p "$EXTRACT_DIR"
             python3 - "$ZIP_FILE" "$EXTRACT_DIR" <<'PY'
-          import sys, zipfile
+          import os, sys, zipfile
           archive, destination = sys.argv[1:]
+          root = os.path.realpath(destination)
           with zipfile.ZipFile(archive) as z:
               bad = z.testzip()
               if bad:
                   raise SystemExit(f"Corrupt ZIP member: {bad}")
+              for member in z.infolist():
+                  target = os.path.realpath(os.path.join(destination, member.filename))
+                  if target != root and not target.startswith(root + os.sep):
+                      raise SystemExit(f"Unsafe ZIP path: {member.filename}")
               z.extractall(destination)
-          print("ZIP integrity check and extraction passed.")
+          print("ZIP integrity, paths and extraction passed.")
           PY
-            PACKAGE_FILE="$(find "$EXTRACT_DIR" -maxdepth 7 -type f -name package.json -print -quit || true)"
+            PACKAGE_FILE="$(find "$EXTRACT_DIR" -maxdepth 8 -type f -name package.json -print -quit || true)"
             if [ -z "$PACKAGE_FILE" ]; then
-              echo '::error::package.json not found inside ZIP.'
+              echo '::error::package.json was not found inside the ZIP.'
               exit 1
             fi
             PROJECT_DIR="$(dirname "$PACKAGE_FILE")"
           fi
+
+          test -s "$PROJECT_DIR/package.json"
+          test -s "$PROJECT_DIR/src/index.ts"
           echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
-          echo "Using project: $PROJECT_DIR"
-          for f in package.json src/index.ts src/Root.tsx src/Video.tsx scripts/prepare-data.mjs; do
-            test -s "$PROJECT_DIR/$f" || { echo "::error::Missing required file: $f"; exit 1; }
-          done
+          echo "Project directory: $PROJECT_DIR"
 
       - name: Verify original project assets
         shell: bash
         run: |
           set -Eeuo pipefail
           cd "$PROJECT_DIR"
+
           for f in \
-            src/config.ts src/cues.json src/timeline.json \
+            src/config.ts src/cues.json src/timeline.json src/Root.tsx src/Video.tsx \
+            scripts/prepare-data.mjs \
             public/audio/voiceover.wav public/audio/music.mp3 public/audio/sfx.mp3 \
             public/fonts/HindSiliguri-Bold.ttf \
             public/people/salah-egypt.png public/people/salah-fiorentina.jpg \
             public/people/salah-2017.png public/people/salah-2019.png \
             public/people/salah-2025.jpg; do
-            test -s "$f" || { echo "::error::Missing or empty asset: $f"; exit 1; }
+            test -s "$f" || { echo "::error::Missing or empty project asset: $f"; exit 1; }
           done
+
           node --input-type=module <<'NODE'
           import fs from 'node:fs';
           const cues = JSON.parse(fs.readFileSync('src/cues.json', 'utf8'));
           const timeline = JSON.parse(fs.readFileSync('src/timeline.json', 'utf8'));
-          if (!Array.isArray(cues.camera) || cues.camera.length === 0) throw new Error('Camera cues missing');
-          if (!Array.isArray(timeline) || timeline.length === 0) throw new Error('Caption timeline missing');
-          console.log(`Assets OK: ${cues.camera.length} camera cues; ${timeline.length} timeline entries.`);
+          if (!Array.isArray(cues.camera) || cues.camera.length === 0) throw new Error('Camera cues are missing');
+          if (!Array.isArray(timeline) || timeline.length === 0) throw new Error('Caption timeline is missing');
+          console.log(`Project assets OK: ${cues.camera.length} camera cues; ${timeline.length} caption entries.`);
           NODE
 
       - name: Install project dependencies
@@ -151,23 +167,27 @@ jobs:
         run: |
           set -Eeuo pipefail
           cd "$PROJECT_DIR"
+
           if [ ! -s public/data/countries.json ]; then
             success=0
             for attempt in 1 2 3; do
-              echo "Country data generation attempt $attempt/3"
+              echo "Country boundary download attempt $attempt/3"
               if npm run data; then success=1; break; fi
-              sleep 6
+              sleep 5
             done
             if [ "$success" -ne 1 ]; then
-              echo '::error::Could not fetch Natural Earth map data after three attempts.'
+              echo '::error::Country boundary data could not be generated.'
               exit 1
             fi
           fi
+
           node --input-type=module <<'NODE'
           import fs from 'node:fs';
           const data = JSON.parse(fs.readFileSync('public/data/countries.json', 'utf8'));
           for (const code of ['EGY', 'CHE', 'GBR', 'TUR']) {
-            if (!Array.isArray(data[code]) || data[code].length === 0) throw new Error(`Missing boundary ${code}`);
+            if (!Array.isArray(data[code]) || data[code].length === 0) {
+              throw new Error(`Missing or empty country boundary: ${code}`);
+            }
           }
           console.log('Country boundary data verified.');
           NODE
@@ -194,9 +214,12 @@ jobs:
           mkdir -p out
           rm -f out/salah.mp4
           npx remotion render src/index.ts SalahStory out/salah.mp4 \
-            --codec=h264 --crf=18 --timeout=240000 --concurrency=2
+            --codec=h264 \
+            --crf=18 \
+            --timeout=240000 \
+            --concurrency=2
           test -s out/salah.mp4 || { echo '::error::Render did not create a non-empty MP4.'; exit 1; }
-          file out/salah.mp4 || true
+          ls -lh out/salah.mp4
 
       - name: Verify video and audio streams and decode
         shell: bash
@@ -207,25 +230,29 @@ jobs:
             -show_entries stream=codec_type,codec_name,width,height,r_frame_rate \
             -show_entries format=duration \
             -of json "$VIDEO" > "$RUNNER_TEMP/salah-probe.json"
+
           node --input-type=module <<'NODE'
           import fs from 'node:fs';
           const p = JSON.parse(fs.readFileSync(`${process.env.RUNNER_TEMP}/salah-probe.json`, 'utf8'));
           const streams = p.streams ?? [];
           const v = streams.find(s => s.codec_type === 'video');
           const a = streams.find(s => s.codec_type === 'audio');
-          if (!v) throw new Error('No video stream found in MP4.');
-          if (!a) throw new Error('No audio stream found in MP4.');
+          if (!v) throw new Error('No video stream found in rendered MP4');
+          if (!a) throw new Error('No audio stream found in rendered MP4');
           if (v.codec_name !== 'h264') throw new Error(`Expected H.264, got ${v.codec_name}`);
-          if (Number(v.width) !== 1080 || Number(v.height) !== 1920) throw new Error(`Wrong dimensions: ${v.width}x${v.height}`);
+          if (Number(v.width) !== 1080 || Number(v.height) !== 1920) throw new Error(`Expected 1080x1920, got ${v.width}x${v.height}`);
           if (v.r_frame_rate !== '30/1') throw new Error(`Expected 30 FPS, got ${v.r_frame_rate}`);
           const duration = Number(p.format?.duration);
-          if (!Number.isFinite(duration) || duration < 140 || duration > 155) throw new Error(`Unexpected duration: ${p.format?.duration}`);
-          console.log(`PASS: ${v.codec_name}, ${v.width}x${v.height}, ${v.r_frame_rate} FPS, ${duration.toFixed(2)}s; audio present.`);
+          if (!Number.isFinite(duration) || duration < 140 || duration > 155) {
+            throw new Error(`Unexpected video duration: ${p.format?.duration}`);
+          }
+          console.log(`Verified: H.264, 1080x1920, 30 FPS, ${duration.toFixed(2)}s, audio present.`);
           NODE
-          "$FFMPEG_BIN" -v error -i "$VIDEO" -f null -
-          echo 'Full MP4 decode passed.'
 
-      - name: Upload verified MP4
+          "$FFMPEG_BIN" -v error -i "$VIDEO" -f null -
+          echo "Full video/audio decode passed."
+
+      - name: Upload verified MP4 artifact
         uses: actions/upload-artifact@v4
         with:
           name: Salah-Map-Full-HD

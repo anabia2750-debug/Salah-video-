@@ -1,0 +1,221 @@
+name: Render Salah Map Video Full HD
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "salah-map-video.zip"
+      - "salah-map-video/**"
+      - ".github/workflows/render-salah.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: render-salah-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install system tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg unzip
+
+      - name: Find and extract project ZIP
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          if [ -f "$GITHUB_WORKSPACE/package.json" ] && [ -f "$GITHUB_WORKSPACE/src/index.ts" ]; then
+            PROJECT_DIR="$GITHUB_WORKSPACE"
+          else
+            ZIP_FILE="$(find "$GITHUB_WORKSPACE" -maxdepth 3 -type f -iname 'salah-map-video.zip' -print -quit)"
+            if [ -z "$ZIP_FILE" ]; then
+              ZIP_FILE="$(find "$GITHUB_WORKSPACE" -maxdepth 3 -type f -iname '*.zip' -print -quit)"
+            fi
+            if [ -z "$ZIP_FILE" ]; then
+              echo "::error::Project ZIP not found. Upload salah-map-video.zip to the repository root."
+              exit 1
+            fi
+
+            EXTRACT_DIR="$RUNNER_TEMP/salah-project"
+            mkdir -p "$EXTRACT_DIR"
+            unzip -q "$ZIP_FILE" -d "$EXTRACT_DIR"
+
+            PACKAGE_FILE="$(find "$EXTRACT_DIR" -maxdepth 5 -type f -name package.json -print -quit)"
+            if [ -z "$PACKAGE_FILE" ]; then
+              echo "::error::package.json not found inside the uploaded ZIP."
+              exit 1
+            fi
+            PROJECT_DIR="$(dirname "$PACKAGE_FILE")"
+          fi
+
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+          echo "Project directory: $PROJECT_DIR"
+          test -f "$PROJECT_DIR/package.json"
+          test -f "$PROJECT_DIR/src/index.ts"
+          test -f "$PROJECT_DIR/src/Root.tsx"
+          test -f "$PROJECT_DIR/src/Video.tsx"
+
+      - name: Verify project assets
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          cd "$PROJECT_DIR"
+
+          for f in \
+            src/config.ts \
+            src/cues.json \
+            src/timeline.json \
+            scripts/prepare-data.mjs \
+            public/audio/voiceover.wav \
+            public/audio/music.mp3 \
+            public/audio/sfx.mp3 \
+            public/fonts/HindSiliguri-Bold.ttf \
+            public/people/salah-egypt.png \
+            public/people/salah-fiorentina.jpg \
+            public/people/salah-2017.png \
+            public/people/salah-2019.png \
+            public/people/salah-2025.jpg
+          do
+            if [ ! -s "$f" ]; then
+              echo "::error::Required project asset is missing or empty: $f"
+              exit 1
+            fi
+          done
+
+          node --input-type=module <<'NODE'
+          import fs from 'node:fs';
+          const cues = JSON.parse(fs.readFileSync('src/cues.json', 'utf8'));
+          const timeline = JSON.parse(fs.readFileSync('src/timeline.json', 'utf8'));
+          if (!Array.isArray(cues.camera) || cues.camera.length === 0) throw new Error('Camera cues missing');
+          if (!Array.isArray(timeline) || timeline.length === 0) throw new Error('Caption timeline missing');
+          const refs = [...(cues.persons || []).map(x => x.img), cues.hero?.img].filter(Boolean);
+          for (const ref of refs) {
+            if (!fs.existsSync(`public/${ref}`)) throw new Error(`Referenced image missing: public/${ref}`);
+          }
+          console.log(`Project data OK: ${cues.camera.length} camera cues, ${timeline.length} caption words`);
+          NODE
+
+      - name: Install project dependencies
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          cd "$PROJECT_DIR"
+          npm install --no-audit --no-fund
+
+      - name: Generate required country boundary data
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          cd "$PROJECT_DIR"
+
+          success=0
+          for attempt in 1 2 3; do
+            echo "Generating country data (attempt $attempt/3)..."
+            if npm run data; then
+              success=1
+              break
+            fi
+            sleep 5
+          done
+
+          if [ "$success" -ne 1 ] || [ ! -s public/data/countries.json ]; then
+            echo "::error::Could not generate public/data/countries.json. Check runner internet access."
+            exit 1
+          fi
+
+          node --input-type=module <<'NODE'
+          import fs from 'node:fs';
+          const d = JSON.parse(fs.readFileSync('public/data/countries.json', 'utf8'));
+          for (const code of ['EGY', 'CHE', 'GBR', 'TUR']) {
+            if (!Array.isArray(d[code]) || d[code].length === 0) {
+              throw new Error(`Country boundary missing: ${code}`);
+            }
+          }
+          console.log('Country boundary data verified: EGY, CHE, GBR, TUR');
+          NODE
+
+      - name: Verify TypeScript
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          cd "$PROJECT_DIR"
+          npx tsc --noEmit
+
+      - name: Ensure Remotion browser
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          cd "$PROJECT_DIR"
+          npx remotion browser ensure
+
+      - name: Render Full HD video
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          cd "$PROJECT_DIR"
+          mkdir -p out
+          npx remotion render src/index.ts SalahStory out/salah.mp4 \
+            --codec=h264 \
+            --crf=18 \
+            --timeout=240000 \
+            --concurrency=4
+
+      - name: Verify final MP4 streams and dimensions
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          cd "$PROJECT_DIR"
+
+          VIDEO="out/salah.mp4"
+          if [ ! -s "$VIDEO" ]; then
+            echo "::error::Rendered MP4 is missing or empty."
+            exit 1
+          fi
+
+          ffprobe -v error \
+            -show_entries stream=codec_type,codec_name,width,height,r_frame_rate \
+            -show_entries format=duration \
+            -of json "$VIDEO" > "$RUNNER_TEMP/salah-probe.json"
+
+          node --input-type=module <<'NODE'
+          import fs from 'node:fs';
+          const p = JSON.parse(fs.readFileSync(process.env.RUNNER_TEMP + '/salah-probe.json', 'utf8'));
+          const streams = p.streams || [];
+          const video = streams.find(s => s.codec_type === 'video');
+          const audio = streams.find(s => s.codec_type === 'audio');
+          if (!video) throw new Error('No video stream found in rendered MP4');
+          if (!audio) throw new Error('No audio stream found in rendered MP4');
+          if (video.codec_name !== 'h264') throw new Error(`Expected H.264, got ${video.codec_name}`);
+          if (Number(video.width) !== 1080 || Number(video.height) !== 1920) {
+            throw new Error(`Expected 1080x1920, got ${video.width}x${video.height}`);
+          }
+          if (video.r_frame_rate !== '30/1') throw new Error(`Expected 30 FPS, got ${video.r_frame_rate}`);
+          const duration = Number(p.format?.duration);
+          if (!Number.isFinite(duration) || duration < 140 || duration > 150) {
+            throw new Error(`Unexpected video duration: ${p.format?.duration}`);
+          }
+          console.log(`Verified: H.264 ${video.width}x${video.height}, ${video.r_frame_rate} FPS, ${duration.toFixed(2)}s, audio present`);
+          NODE
+
+      - name: Upload verified MP4
+        uses: actions/upload-artifact@v4
+        with:
+          name: Salah-Map-Full-HD
+          path: ${{ env.PROJECT_DIR }}/out/salah.mp4
+          if-no-files-found: error
+          retention-days: 7
